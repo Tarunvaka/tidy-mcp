@@ -1,9 +1,14 @@
 from pathlib import Path
+from types import SimpleNamespace
+
+from openpyxl import Workbook
+from pptx import Presentation
 
 from tidy_mcp.core import store
+from tidy_mcp.core.cache import DescriptionCache
 from tidy_mcp.core.executor import apply_plan
 from tidy_mcp.core.extract import extract_text
-from tidy_mcp.core.llm import Describer, safe_name
+from tidy_mcp.core.llm import PROMPT_VERSION, Describer, safe_name
 from tidy_mcp.core.models import Description, FileInfo, FileKind, MoveAction
 from tidy_mcp.core.planner import build_plan, find_duplicates
 from tidy_mcp.core.scanner import TRASH_DIR, scan
@@ -35,6 +40,93 @@ def test_extract_reads_pdf_title_and_text(messy):
     assert "Lease Agreement" in extract_text(files["final_v3_real.pdf"])
     assert "Grocery list" in extract_text(files["Untitled-1.md"])
     assert extract_text(files["Docker.dmg"]) == ""
+
+
+def test_extract_samples_first_sheet_only(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Part", "Stock", "Ordered"])
+    sheet.append(["Gear", 0, False])
+    for _ in range(4):
+        sheet.append(["Rotor", None, 3])
+    sheet.append(["Beyond sample"])
+    book.create_sheet().append(["Other sheet"])
+    book.save(tmp_path / "report.XLSX")
+
+    info = scan(tmp_path)[0]
+    sample = extract_text(info)
+    assert sample.splitlines()[:2] == ["Part\tStock\tOrdered", "Gear\t0\tFalse"]
+    assert "Rotor\t\t3" in sample
+    assert "Beyond sample" not in sample and "Other sheet" not in sample
+    assert extract_text(info, max_chars=4) == "Part"
+
+
+def test_extract_slide_titles_and_text_once(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Workshop"
+    slide.placeholders[1].text = "Fixture setup"
+    blank = deck.slides.add_slide(deck.slide_layouts[6])
+    table = blank.shapes.add_table(1, 2, 0, 0, 2000000, 500000).table
+    table.cell(0, 0).text = "Part"
+    table.cell(0, 1).text = "Stock"
+    deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = "Next steps"
+    deck.save(tmp_path / "deck.pptx")
+    info = scan(tmp_path)[0]
+    assert extract_text(info).splitlines() == [
+        "Workshop",
+        "Fixture setup",
+        "Part\tStock",
+        "Next steps",
+    ]
+    assert extract_text(info, max_chars=8) == "Workshop"
+
+
+def test_office_sample_limit_and_unreadable_files(tmp_path):
+    book = Workbook()
+    book.active.append(["X" * 5000])
+    book.save(tmp_path / "large.xlsx")
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = "X" * 5000
+    deck.save(tmp_path / "large.pptx")
+    for suffix in ("xlsx", "pptx"):
+        (tmp_path / f"broken.{suffix}").write_bytes(b"not an Office file")
+    files = scan(tmp_path)
+    assert len(files) == 4
+    for info in files:
+        assert extract_text(info) == ("X" * 4000 if info.path.stem == "large" else "")
+
+
+def test_plan_names_office_files_from_their_content(tmp_path, monkeypatch):
+    book = Workbook()
+    book.active.append(["Inventory"])
+    book.save(tmp_path / "one.xlsx")
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = "Orientation"
+    deck.save(tmp_path / "two.pptx")
+    before = snapshot(tmp_path)
+    cache = DescriptionCache(Path(":memory:"))
+    describer = Describer(cache=cache)
+    files = scan(tmp_path)
+    # A cached filename-only answer must not hide the new content sample.
+    for info in files:
+        prefix = f"{info.hash}|{info.path.name}|{describer.text_model}|{describer.vision_model}"
+        cache.put(f"{prefix}|{PROMPT_VERSION}", fake_describe(info))
+    calls = []
+
+    def chat(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        calls.append(prompt)
+        name = next(word for word in ("Inventory", "Orientation") if f"Content:\n{word}" in prompt)
+        answer = Description(name=name, category="Documents", summary="").model_dump_json()
+        return SimpleNamespace(message=SimpleNamespace(content=answer))
+
+    monkeypatch.setattr(describer.client, "chat", chat)
+    for _ in range(2):
+        plan = build_plan(tmp_path, files, describer.describe)
+        assert {m.destination.name for m in plan.moves} == {"Inventory.xlsx", "Orientation.pptx"}
+    assert len(calls) == 2
+    assert snapshot(tmp_path) == before
 
 
 def test_duplicates_are_found(messy):

@@ -90,6 +90,8 @@ class Describer:
     def describe(self, info: FileInfo) -> Description:
         """Describe one file. Falls back to a safe default if the model fails."""
         key = f"{info.hash}|{info.path.name}|{self.text_model}|{self.vision_model}|{PROMPT_VERSION}"
+        if info.path.suffix.lower() in {".xlsx", ".pptx"}:
+            key += "|office-text"  # Previous answers for these formats only saw the file name.
         if self.cache and (hit := self.cache.get(key)):
             return hit
         try:
